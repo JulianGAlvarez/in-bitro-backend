@@ -1,74 +1,66 @@
 const express = require("express");
 const axios = require("axios");
 const cors = require("cors");
-const geoip = require("geoip-lite"); // Para obtener país desde IP
+const geoip = require("geoip-lite");
 
 const app = express();
-
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "10kb" }));
 
-// Ruta inicial
-app.get("/", (req, res) => {
-    res.send("El servidor está funcionando ✔️");
-});
+const MAX_COLA = 100;
+const cola = []; // semillas pendientes para Unity
 
-let lastSeed = null;
+// IP del visitante (en Render viene primera en x-forwarded-for)
+function ipCliente(req) {
+    const reenviada = req.headers["x-forwarded-for"];
+    return (reenviada ? reenviada.split(",")[0] : req.socket.remoteAddress).trim();
+}
 
-// 1) Endpoint – la web obtiene la IP y datos del usuario
-app.get("/userdata", async (req, res) => {
+// Datos aproximados de la IP del visitante (no la del servidor)
+async function datosIP(ip) {
+    const geo = geoip.lookup(ip);
+    const base = { ip, city: geo?.city || "", isp: "", country: geo?.country || "Desconocido" };
     try {
-        const ipInfo = await axios.get("https://ipapi.co/json/");
-        res.json({
-            ip: ipInfo.data.ip,
-            city: ipInfo.data.city,
-            isp: ipInfo.data.org,
-            country: ipInfo.data.country_name
-        });
-    } catch (err) {
-        res.status(500).json({ error: "Error obteniendo datos" });
+        const { data } = await axios.get(`https://ipapi.co/${ip}/json/`, { timeout: 4000 });
+        if (data.error) return base;
+        return { ip, city: data.city || base.city, isp: data.org || "", country: data.country_name || base.country };
+    } catch {
+        return base; // si falla el servicio, la semilla se crea igual
     }
-});
+}
 
-// 2) Endpoint para recibir la semilla desde la web
-app.post("/sendSeed", (req, res) => {
+const numero = (v, max) => Math.min(Math.max(Number(v) || 0, 0), max);
+
+app.get("/", (req, res) => res.send("El servidor está funcionando ✔️"));
+
+app.get("/userdata", async (req, res) => res.json(await datosIP(ipCliente(req))));
+
+app.post("/sendSeed", async (req, res) => {
     try {
-        let seed = req.body;
+        const { name, latency, downlink, pico } = req.body || {};
+        const seed = {
+            name: String(name || "Anónimo").trim().slice(0, 24),
+            latency: Math.round(numero(latency, 5000)) || 400, // sin dato: peor caso
+            downlink: numero(downlink, 1000),
+            pico: numero(pico, 1000),
+            timestamp: Date.now(),
+            ...(await datosIP(ipCliente(req))),
+        };
 
-        // Obtener IP del cliente que envía la semilla
-        const clientIP = req.headers['x-forwarded-for'] || req.connection.remoteAddress;
-
-        // Obtener país usando geoip-lite
-        const geo = geoip.lookup(clientIP);
-
-        // Agregar ip y country a la semilla
-        seed.ip = clientIP;
-        seed.country = geo ? geo.country : "Desconocido";
-
-        lastSeed = seed;
-
-        console.log("Nueva semilla recibida:", lastSeed);
-        res.json({ ok: true });
+        if (cola.length >= MAX_COLA) return res.status(429).json({ error: "Cola llena" });
+        cola.push(seed);
+        res.json({ ok: true, posicion: cola.length });
     } catch (err) {
         console.error("Error procesando la semilla:", err);
         res.status(500).json({ error: "Error procesando la semilla" });
     }
 });
 
-// 3) Endpoint para Unity – obtener la última semilla
+// Unity recibe una semilla por pedido, en orden de llegada
 app.get("/getSeed", (req, res) => {
-    if (!lastSeed) {
-        return res.json({ available: false, seed: null });
-    }
-
-    res.json({
-        available: true,
-        seed: lastSeed
-    });
-
-    // Resetear lastSeed para que no se envíe dos veces
-    lastSeed = null;
+    const seed = cola.shift() || null;
+    res.json({ available: seed !== null, seed });
 });
 
-// Iniciar servidor
-app.listen(3000, () => console.log("Servidor en http://localhost:3000"));
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Servidor en el puerto ${PORT}`));
